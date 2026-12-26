@@ -19,6 +19,7 @@
  *    own, so handle 0 ended up in the submit. (plane+392 is that mapping, not
  *    memory: it cannot be exported.) The function that maps an image is hooked
  *    to remember the memory, and the lookup is replaced by one that uses it.
+ *    Images that do share the mapping (FFmpeg 8's) are looked up as before.
  *
  * 3. vkCmdDecodeVideoKHR maps the slice memory to read it and then unmaps it,
  *    even if the application had mapped it. The application then crashes, or
@@ -45,6 +46,8 @@
  *    reads the colours from the brightness plane. The driver gives the right
  *    answer for the format's plane 1, so that is asked instead.
  *
+ * It also adds VK_KHR_video_decode_vp9: see vp9_vulkan.c.
+ *
  * 1-4 are patched in memory, when a device with VK_KHR_video_queue is created,
  * and only if the original code is found. Other drivers and GPUs are left alone.
  *
@@ -64,6 +67,7 @@
 #include <unistd.h>
 #include <vulkan/vulkan.h>
 #include <vulkan/vk_layer.h>
+#include "vkvideofix.h"
 
 #define DRIVER       "libnvidia-glcore.so.540.5.0"
 #define OFF_BIND     0x17f2bd0  /* ldr x1, [x19, #256] */
@@ -73,16 +77,11 @@
 #define OFF_GETHANDLE 0x178d740 /* handle of a memory object */
 #define OFF_SUBMIT   0x222b718  /* jump slot of NvRmHost1xChannelSubmitPRIVATE */
 
-#define LOG(...) do { if (verbose) fprintf(stderr, "vkvideofix: " __VA_ARGS__); } while (0)
-
-static int verbose;
+int verbose;
 static uintptr_t base;
+static int have_vp9; /* the driver was patched for it */
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static int (*get_handle)(void *dev, void *mem, int *out, int dmabuf);
-
-#define U64(p, o) (*(uint64_t *)((char *)(p) + (o)))
-#define PTR(p, o) (*(void **)((char *)(p) + (o)))
-#define I32(p, o) (*(int32_t *)((char *)(p) + (o)))
 
 /* image and plane -> memory object and offset, recorded when it is mapped */
 struct bound { struct bound *next; void *image, *mem; uint64_t offset; uint32_t plane; };
@@ -141,7 +140,8 @@ __asm__(
 
 static int picture_handle(void *pic, uint32_t plane, uint64_t *offset)
 {
-    void *image = PTR(pic, 240), *a, *b;
+    void *image = PTR(pic, 240), *mem = NULL, *a, *b;
+    uint64_t start = 0;
     struct bound *e;
     int *slot, ret = 0;
 
@@ -150,11 +150,18 @@ static int picture_handle(void *pic, uint32_t plane, uint64_t *offset)
     slot = &I32(pic, 252 + 4 * plane);
 
     pthread_mutex_lock(&lock);
-    e = lookup(image, plane);
-    if (e && e->mem && (a = PTR(e->mem, 80)) && (a = PTR(a, 0)) && (b = PTR(a, 32))) {
-        *offset = U64(e->mem, 96) - U64(b, 0) + e->offset;
+    if ((a = PTR(image, 832)) && (b = PTR((char *)a + 480 * plane, 400))) {
+        /* shares its memory's mapping: the driver knows */
+        mem   = PTR(b, 240);
+        start = U64((char *)a + 480 * plane, 448);
+    } else if ((e = lookup(image, plane))) {
+        mem   = e->mem;
+        start = e->offset;
+    }
+    if (mem && (a = PTR(mem, 80)) && (a = PTR(a, 0)) && (b = PTR(a, 32))) {
+        *offset = U64(mem, 96) - U64(b, 0) + start;
         if (*slot < 0) {
-            ret = get_handle(PTR(pic, 232), e->mem, slot, 0);
+            ret = get_handle(PTR(pic, 232), mem, slot, 0);
             LOG("picture %p plane %u: ret %d handle %d offset %#lx (rm %#x)\n",
                 pic, plane, ret, *slot, (unsigned long)*offset, I32(b, 36));
         }
@@ -175,7 +182,7 @@ static int find(struct dl_phdr_info *i, size_t s, void *d)
     return 1;
 }
 
-static int patch(uintptr_t addr, const uint32_t *expect, const uint32_t *code, int n)
+int patch(uintptr_t addr, const uint32_t *expect, const uint32_t *code, int n)
 {
     long pg = sysconf(_SC_PAGESIZE);
     uintptr_t s = addr & ~(pg - 1), e = (addr + n * 4 + pg - 1) & ~(pg - 1);
@@ -190,7 +197,7 @@ static int patch(uintptr_t addr, const uint32_t *expect, const uint32_t *code, i
     return 0;
 }
 
-static void jump(uint32_t code[4], void *to)
+void jump(uint32_t code[4], void *to)
 {
     code[0] = 0x58000050; /* ldr x16, .+8 */
     code[1] = 0xd61f0200; /* br  x16 */
@@ -311,6 +318,8 @@ static void apply(void)
         LOG("patching failed\n");
     else
         LOG("driver patched\n");
+    if (!(have_vp9 = !vp9_patch(base)))
+        LOG("no VP9: unexpected driver code\n");
     *(void **)(base + OFF_SUBMIT) = submit;
 }
 
@@ -328,12 +337,13 @@ static struct {
     void *key;
     PFN_vkGetDeviceProcAddr next;
     PFN_vkGetImageSubresourceLayout layout; /* set if the device needs fix 7 */
+    struct vp9_device *vp9;                 /* set if VP9 decoding is enabled */
 } devices[64];
 static pthread_mutex_t layer_lock = PTHREAD_MUTEX_INITIALIZER;
 
 #define KEY(handle) (*(void **)(handle))
 
-static PFN_vkVoidFunction next_instance(void *handle, const char *name)
+PFN_vkVoidFunction next_instance(void *handle, const char *name)
 {
     PFN_vkGetInstanceProcAddr f = NULL;
     VkInstance instance = VK_NULL_HANDLE;
@@ -349,7 +359,7 @@ static PFN_vkVoidFunction next_instance(void *handle, const char *name)
 }
 
 /* The Tegra X1, driven by the driver version we know? */
-static int affected(VkPhysicalDevice dev)
+int affected(VkPhysicalDevice dev)
 {
     PFN_vkGetPhysicalDeviceProperties f = (void *)next_instance(dev, "vkGetPhysicalDeviceProperties");
     VkPhysicalDeviceProperties p;
@@ -407,13 +417,32 @@ DestroyInstance(VkInstance instance, const VkAllocationCallbacks *alloc)
         f(instance, alloc);
 }
 
+/* Hide external_memory_host, offer VP9 next to HEVC */
+static uint32_t edit_extensions(VkExtensionProperties *e, uint32_t n)
+{
+    uint32_t kept = 0;
+    int hevc = 0, vp9 = 0;
+
+    for (uint32_t i = 0; i < n; i++) {
+        if (!strcmp(e[i].extensionName, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME))
+            continue;
+        hevc |= !strcmp(e[i].extensionName, VK_KHR_VIDEO_DECODE_H265_EXTENSION_NAME);
+        vp9  |= !strcmp(e[i].extensionName, VK_KHR_VIDEO_DECODE_VP9_EXTENSION_NAME);
+        e[kept++] = e[i];
+    }
+    if (hevc && !vp9)
+        e[kept++] = (VkExtensionProperties){ VK_KHR_VIDEO_DECODE_VP9_EXTENSION_NAME,
+                                             VK_KHR_VIDEO_DECODE_VP9_SPEC_VERSION };
+    return kept;
+}
+
 static VKAPI_ATTR VkResult VKAPI_CALL
 EnumerateDeviceExtensionProperties(VkPhysicalDevice dev, const char *layer, uint32_t *count,
                                    VkExtensionProperties *out)
 {
     PFN_vkEnumerateDeviceExtensionProperties f;
     VkExtensionProperties *all;
-    uint32_t n = 0, kept = 0;
+    uint32_t n = 0;
     VkResult r;
 
     if (layer && !strcmp(layer, "VK_LAYER_SWITCHROOT_vkvideofix")) {
@@ -428,21 +457,17 @@ EnumerateDeviceExtensionProperties(VkPhysicalDevice dev, const char *layer, uint
 
     if ((r = f(dev, NULL, &n, NULL)) != VK_SUCCESS)
         return r;
-    if (!(all = calloc(n + 1, sizeof(*all))))
+    if (!(all = calloc(n + 2, sizeof(*all))))
         return VK_ERROR_OUT_OF_HOST_MEMORY;
     if ((r = f(dev, NULL, &n, all)) == VK_SUCCESS) {
-        for (uint32_t i = 0; i < n; i++) {
-            if (!strcmp(all[i].extensionName, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME))
-                continue;
-            if (out && kept == *count) {
-                r = VK_INCOMPLETE;
-                break;
-            }
-            if (out)
-                out[kept] = all[i];
-            kept++;
+        n = edit_extensions(all, n);
+        if (out && *count < n) {
+            n = *count;
+            r = VK_INCOMPLETE;
         }
-        *count = kept;
+        if (out)
+            memcpy(out, all, n * sizeof(*all));
+        *count = n;
     }
     free(all);
     return r;
@@ -454,8 +479,12 @@ GetPhysicalDeviceVideoCapabilitiesKHR(VkPhysicalDevice dev, const VkVideoProfile
 {
     PFN_vkGetPhysicalDeviceVideoCapabilitiesKHR f =
         (void *)next_instance(dev, "vkGetPhysicalDeviceVideoCapabilitiesKHR");
-    VkResult r = f(dev, profile, caps);
+    VkResult r;
 
+    if (profile->videoCodecOperation == VK_VIDEO_CODEC_OPERATION_DECODE_VP9_BIT_KHR && affected(dev))
+        return ((PFN_vkGetPhysicalDeviceVideoCapabilitiesKHR)vp9_instance_function(
+                    "vkGetPhysicalDeviceVideoCapabilitiesKHR"))(dev, profile, caps);
+    r = f(dev, profile, caps);
     if (r == VK_SUCCESS && profile->videoCodecOperation == VK_VIDEO_CODEC_OPERATION_DECODE_H265_BIT_KHR &&
         affected(dev)) {
         if (caps->maxCodedExtent.width > HEVC_MAX_WIDTH)
@@ -474,8 +503,11 @@ CreateDevice(VkPhysicalDevice dev, const VkDeviceCreateInfo *info, const VkAlloc
     PFN_vkCreateDevice f = (void *)next_instance(dev, "vkCreateDevice");
     VkLayerDeviceCreateInfo *l = (void *)info->pNext;
     PFN_vkGetDeviceProcAddr gdpa;
+    VkDeviceCreateInfo ci = *info;
+    const char *names[info->enabledExtensionCount + 1];
+    struct vp9_device *v = NULL;
     VkResult r;
-    int i, video = 0;
+    int i, video = 0, vp9 = 0, hevc = 0;
 
     while (l && !(l->sType == VK_STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO && l->function == VK_LAYER_LINK_INFO))
         l = (void *)l->pNext;
@@ -490,9 +522,32 @@ CreateDevice(VkPhysicalDevice dev, const VkDeviceCreateInfo *info, const VkAlloc
             video = 1;
         }
 
-    r = f(dev, info, alloc, out);
+    /* the driver knows HEVC, not VP9 */
+    ci.ppEnabledExtensionNames = names;
+    ci.enabledExtensionCount   = 0;
+    for (uint32_t e = 0; e < info->enabledExtensionCount; e++) {
+        const char *name = info->ppEnabledExtensionNames[e];
+        if (video && !strcmp(name, VK_KHR_VIDEO_DECODE_VP9_EXTENSION_NAME)) {
+            vp9 = 1;
+            continue;
+        }
+        hevc |= !strcmp(name, VK_KHR_VIDEO_DECODE_H265_EXTENSION_NAME);
+        names[ci.enabledExtensionCount++] = name;
+    }
+    if (vp9 && !have_vp9)
+        return VK_ERROR_EXTENSION_NOT_PRESENT;
+    if (vp9 && !hevc)
+        names[ci.enabledExtensionCount++] = VK_KHR_VIDEO_DECODE_H265_EXTENSION_NAME;
+
+    r = f(dev, &ci, alloc, out);
     if (r != VK_SUCCESS)
         return r;
+    if (vp9 && (v = calloc(1, sizeof(*v)))) {
+        v->device = *out;
+#define F(name) v->name = (void *)gdpa(*out, "vk" #name);
+        DEVICE_FUNCTIONS(F)
+#undef F
+    }
     pthread_mutex_lock(&layer_lock);
     for (i = 0; i < 64; i++)
         if (!devices[i].next || devices[i].key == KEY(*out))
@@ -502,8 +557,22 @@ CreateDevice(VkPhysicalDevice dev, const VkDeviceCreateInfo *info, const VkAlloc
         devices[i].next = gdpa;
         devices[i].layout = video ? (void *)gdpa(*out, "vkGetImageSubresourceLayout") : NULL;
     }
+    if (i < 64)
+        devices[i].vp9 = v;
     pthread_mutex_unlock(&layer_lock);
     return r;
+}
+
+struct vp9_device *device_vp9(void *handle)
+{
+    struct vp9_device *v = NULL;
+
+    pthread_mutex_lock(&layer_lock);
+    for (int i = 0; i < 64 && !v; i++)
+        if (devices[i].next && devices[i].key == KEY(handle))
+            v = devices[i].vp9;
+    pthread_mutex_unlock(&layer_lock);
+    return v;
 }
 
 static PFN_vkVoidFunction next_device(VkDevice dev, const char *name, int forget)
@@ -514,8 +583,11 @@ static PFN_vkVoidFunction next_device(VkDevice dev, const char *name, int forget
     for (int i = 0; i < 64 && !f; i++)
         if (devices[i].next && devices[i].key == KEY(dev)) {
             f = devices[i].next;
-            if (forget)
+            if (forget) {
+                free(devices[i].vp9);
+                devices[i].vp9  = NULL;
                 devices[i].next = NULL;
+            }
         }
     pthread_mutex_unlock(&layer_lock);
     return f ? f(dev, name) : NULL;
@@ -557,12 +629,16 @@ GetImageSubresourceLayout(VkDevice dev, VkImage image, const VkImageSubresource 
 static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
 layer_gdpa(VkDevice dev, const char *name)
 {
+    PFN_vkVoidFunction f;
+
     if (!strcmp(name, "vkGetDeviceProcAddr"))
         return (PFN_vkVoidFunction)layer_gdpa;
     if (!strcmp(name, "vkDestroyDevice"))
         return (PFN_vkVoidFunction)DestroyDevice;
     if (!strcmp(name, "vkGetImageSubresourceLayout") && next_layout(dev))
         return (PFN_vkVoidFunction)GetImageSubresourceLayout;
+    if (device_vp9(dev) && (f = vp9_device_function(name)) && next_device(dev, name, 0))
+        return f;
     return next_device(dev, name, 0);
 }
 
@@ -580,7 +656,8 @@ layer_gipa(VkInstance instance, const char *name)
     if (!instance || !(n = next_instance(instance, name)))
         return NULL;
     F(GetPhysicalDeviceVideoCapabilitiesKHR)
-    return n;
+    PFN_vkVoidFunction v = vp9_instance_function(name);
+    return v ? v : n;
 }
 
 EXPORT VKAPI_ATTR VkResult VKAPI_CALL
