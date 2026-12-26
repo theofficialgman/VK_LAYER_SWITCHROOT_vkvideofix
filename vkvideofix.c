@@ -1,0 +1,558 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later
+ *
+ * Copyright (C) 2026 theofficialgman
+ */
+/*
+ * vkvideofix: Vulkan layer that makes Vulkan Video decode (H.264, HEVC) work on
+ * the Tegra X1 (GM20B) with the L4T 36.5.2 driver (libnvidia-glcore.so.540.5.0).
+ *
+ * The driver advertises VK_KHR_video_decode_{h264,h265} on this chip, but:
+ *
+ * 1. When a buffer object is bound to memory, its nvmap handle is fetched
+ *    using obj->memory (+256) before that field is set: NULL dereference in
+ *    vkCreateQueryPool and vkBindVideoSessionMemoryKHR. The right pointer is
+ *    in x20, so the load becomes "mov x1, x20".
+ *
+ * 2. The handle lookup for pictures expects the bound memory in plane+400.
+ *    The bind code only stores it for images that share the address mapping
+ *    of their memory. Tiled images on pre-Volta chips have a mapping of their
+ *    own, so handle 0 ended up in the submit. (plane+392 is that mapping, not
+ *    memory: it cannot be exported.) The function that maps an image is hooked
+ *    to remember the memory, and the lookup is replaced by one that uses it.
+ *
+ * 3. vkCmdDecodeVideoKHR maps the slice memory to read it and then unmaps it,
+ *    even if the application had mapped it. The application then crashes, or
+ *    writes its slices into whatever was mapped there next. The unmap is
+ *    skipped; vkUnmapMemory and vkFreeMemory still do it.
+ *
+ * 4. The driver submits plain nvmap handles where libnvrm_host1x wants buffers
+ *    registered with the channel. The library's fallback registers a buffer
+ *    again for every reference, each time under a new id, so the kernel can't
+ *    match relocations to their command buffer and leaves GPU addresses in
+ *    the commands. NvRmHost1xChannelSubmitPRIVATE is wrapped to register each
+ *    distinct buffer once per submit.
+ *
+ * 5. VK_EXT_external_memory_host imports ordinary cached memory as "coherent".
+ *    It is not on this chip, so the CPU reads stale cache lines. The extension
+ *    is hidden; programs fall back to a copy.
+ *
+ * 6. HEVC sessions are limited by their number of macroblocks, but the driver
+ *    reports a maximum of 4096x4096, which it then refuses to create. A size
+ *    that works is reported instead.
+ *
+ * 1-4 are patched in memory, when a device with VK_KHR_video_queue is created,
+ * and only if the original code is found. Other drivers and GPUs are left alone.
+ *
+ * VKVIDEOFIX_DEBUG=1 prints what it does; DISABLE_VKVIDEOFIX=1 turns it off.
+ */
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <link.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#include <vulkan/vulkan.h>
+#include <vulkan/vk_layer.h>
+
+#define DRIVER       "libnvidia-glcore.so.540.5.0"
+#define OFF_BIND     0x17f2bd0  /* ldr x1, [x19, #256] */
+#define OFF_UNMAPSLICE 0x17f3e90 /* unmap after vkCmdDecodeVideoKHR read the slices */
+#define OFF_MAPIMAGE 0x17928d0  /* map memory into the image's own range */
+#define OFF_LOOKUP   0x17f3b90  /* picture handle lookup */
+#define OFF_GETHANDLE 0x178d740 /* handle of a memory object */
+#define OFF_SUBMIT   0x222b718  /* jump slot of NvRmHost1xChannelSubmitPRIVATE */
+
+#define LOG(...) do { if (verbose) fprintf(stderr, "vkvideofix: " __VA_ARGS__); } while (0)
+
+static int verbose;
+static uintptr_t base;
+static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+static int (*get_handle)(void *dev, void *mem, int *out, int dmabuf);
+
+#define U64(p, o) (*(uint64_t *)((char *)(p) + (o)))
+#define PTR(p, o) (*(void **)((char *)(p) + (o)))
+#define I32(p, o) (*(int32_t *)((char *)(p) + (o)))
+
+/* image and plane -> memory object and offset, recorded when it is mapped */
+struct bound { struct bound *next; void *image, *mem; uint64_t offset; uint32_t plane; };
+#define BUCKETS 4096
+static struct bound *table[BUCKETS];
+
+static struct bound **bucket(void *image)
+{
+    return &table[((uintptr_t)image >> 4) * 2654435761u % BUCKETS];
+}
+
+static struct bound *lookup(void *image, uint32_t plane)
+{
+    struct bound *e;
+    for (e = *bucket(image); e; e = e->next)
+        if (e->image == image && e->plane == plane)
+            break;
+    return e;
+}
+
+__attribute__((used, visibility("hidden")))
+void vkvideofix_record(void *image, void *x1, uint32_t plane, uint64_t x3,
+                       uint64_t size, void *mem, uint64_t offset)
+{
+    struct bound *e;
+
+    pthread_mutex_lock(&lock);
+    if (!(e = lookup(image, plane)) && (e = calloc(1, sizeof(*e)))) {
+        e->image = image;
+        e->plane = plane;
+        e->next  = *bucket(image);
+        *bucket(image) = e;
+    }
+    if (e) {
+        e->mem    = mem;
+        e->offset = offset;
+    }
+    pthread_mutex_unlock(&lock);
+}
+
+/* Record the arguments, run the four replaced instructions, continue. */
+__attribute__((visibility("hidden"))) uintptr_t vkvideofix_resume;
+extern char vkvideofix_map_hook[] __attribute__((visibility("hidden")));
+__asm__(
+"   .text\n   .p2align 4\n   .hidden vkvideofix_map_hook\n"
+"   .globl vkvideofix_map_hook\nvkvideofix_map_hook:\n"
+"   stp x0, x1, [sp, #-80]!\n   stp x2, x3, [sp, #16]\n"
+"   stp x4, x5, [sp, #32]\n     stp x6, x7, [sp, #48]\n"
+"   str x30, [sp, #64]\n        bl  vkvideofix_record\n"
+"   ldr x30, [sp, #64]\n        ldp x6, x7, [sp, #48]\n"
+"   ldp x4, x5, [sp, #32]\n     ldp x2, x3, [sp, #16]\n"
+"   ldp x0, x1, [sp], #80\n"
+"   adrp x16, vkvideofix_resume\n  ldr x16, [x16, :lo12:vkvideofix_resume]\n"
+"   ldr w8, [x0, #304]\n  cmp w2, #0\n  ldr w9, [sp]\n  ccmp w8, #1, #0, ne\n"
+"   br  x16\n");
+
+static int picture_handle(void *pic, uint32_t plane, uint64_t *offset)
+{
+    void *image = PTR(pic, 240), *a, *b;
+    struct bound *e;
+    int *slot, ret = 0;
+
+    if (!image || plane > 3)
+        return 0;
+    slot = &I32(pic, 252 + 4 * plane);
+
+    pthread_mutex_lock(&lock);
+    e = lookup(image, plane);
+    if (e && e->mem && (a = PTR(e->mem, 80)) && (a = PTR(a, 0)) && (b = PTR(a, 32))) {
+        *offset = U64(e->mem, 96) - U64(b, 0) + e->offset;
+        if (*slot < 0) {
+            ret = get_handle(PTR(pic, 232), e->mem, slot, 0);
+            LOG("picture %p plane %u: ret %d handle %d offset %#lx (rm %#x)\n",
+                pic, plane, ret, *slot, (unsigned long)*offset, I32(b, 36));
+        }
+        ret = *slot < 0 ? 0 : *slot;
+    } else {
+        LOG("picture %p image %p plane %u: memory unknown\n", pic, image, plane);
+    }
+    pthread_mutex_unlock(&lock);
+    return ret;
+}
+
+static int find(struct dl_phdr_info *i, size_t s, void *d)
+{
+    const char *n = strrchr(i->dlpi_name, '/');
+    if (strcmp(n ? n + 1 : i->dlpi_name, DRIVER))
+        return 0;
+    base = i->dlpi_addr;
+    return 1;
+}
+
+static int patch(uintptr_t addr, const uint32_t *expect, const uint32_t *code, int n)
+{
+    long pg = sysconf(_SC_PAGESIZE);
+    uintptr_t s = addr & ~(pg - 1), e = (addr + n * 4 + pg - 1) & ~(pg - 1);
+
+    if (memcmp((void *)addr, expect, n * 4))
+        return -1;
+    if (mprotect((void *)s, e - s, PROT_READ | PROT_WRITE | PROT_EXEC))
+        return -1;
+    memcpy((void *)addr, code, n * 4);
+    mprotect((void *)s, e - s, PROT_READ | PROT_EXEC);
+    __builtin___clear_cache((char *)addr, (char *)addr + n * 4);
+    return 0;
+}
+
+static void jump(uint32_t code[4], void *to)
+{
+    code[0] = 0x58000050; /* ldr x16, .+8 */
+    code[1] = 0xd61f0200; /* br  x16 */
+    memcpy(code + 2, &to, 8);
+}
+
+static void *next(const char *name)
+{
+    void *p = NULL, *h;
+    if ((h = dlopen("libnvrm_host1x.so", RTLD_NOW)))
+        p = dlsym(h, name);
+    if (!p && (h = dlopen("libnvrm_mem.so", RTLD_NOW)))
+        p = dlsym(h, name);
+    return p;
+}
+
+struct register_buffer { int32_t fd; uint32_t id, flags, pad; };
+#define REGISTER_BUFFER _IOWR('H', 32, struct register_buffer)
+#define PINNED          0x40000000u /* marks a registered id for the library */
+#define MAX_BUFFERS     64
+
+struct pins { int fd, n; uint32_t handle[MAX_BUFFERS], id[MAX_BUFFERS]; };
+
+struct cmd   { uint32_t w0, w1, mem, offset, words, w5, w6; };
+struct reloc { uint32_t cmd_mem, cmd_offset, mem, offset; uint64_t address; };
+
+static int (*get_fd)(uint32_t);
+static int (*channel_fd)(void *);
+static int (*real_submit)(void *, const struct cmd *, uint32_t, void *, void *,
+                          const struct reloc *, void *, void *, uint32_t, void *,
+                          void *, uint32_t, void *);
+
+static uint32_t pin(struct pins *p, uint32_t handle)
+{
+    struct register_buffer r = { 0 };
+    int i;
+
+    if (handle & PINNED)
+        return handle;
+    for (i = 0; i < p->n; i++)
+        if (p->handle[i] == handle)
+            return p->id[i] | PINNED;
+    if (p->n == MAX_BUFFERS || (r.fd = get_fd(handle)) < 0)
+        return handle;
+    i = ioctl(p->fd, REGISTER_BUFFER, &r);
+    close(r.fd);
+    if (i < 0)
+        return handle; /* leave it to the library's fallback */
+    p->handle[p->n] = handle;
+    p->id[p->n++]   = r.id;
+    return r.id | PINNED;
+}
+
+static int submit(void *ch, const struct cmd *cmds, uint32_t ncmds, void *a3, void *a4,
+                  const struct reloc *relocs, void *a6, void *a7, uint32_t nrelocs,
+                  void *thresholds, void *syncpts, uint32_t nsyncpts, void *s4)
+{
+    struct cmd c[ncmds + 1];
+    struct reloc r[nrelocs + 1];
+    struct pins p = { 0 };
+    uint32_t i;
+    int ret;
+
+    p.fd = channel_fd(ch);
+    memcpy(c, cmds, ncmds * sizeof(*c));
+    memcpy(r, relocs, nrelocs * sizeof(*r));
+    for (i = 0; i < ncmds; i++)
+        c[i].mem = pin(&p, c[i].mem);
+    for (i = 0; i < nrelocs; i++) {
+        r[i].cmd_mem = pin(&p, r[i].cmd_mem);
+        r[i].mem     = pin(&p, r[i].mem);
+    }
+
+    ret = real_submit(ch, c, ncmds, a3, a4, r, a6, a7, nrelocs,
+                      thresholds, syncpts, nsyncpts, s4);
+    LOG("submit: %u commands, %u relocs, %d buffers: ret %#x\n", ncmds, nrelocs, p.n, ret);
+
+    /* running jobs hold their own references */
+    for (i = 0; i < p.n; i++) {
+        struct register_buffer u = { .id = p.id[i], .flags = 1 };
+        ioctl(p.fd, REGISTER_BUFFER, &u);
+    }
+    return ret;
+}
+
+static void apply(void)
+{
+    static const uint32_t bind_old[] = { 0xf9408261 }, bind_new[] = { 0xaa1403e1 };
+    /* slice memory: do not unmap what the app may have mapped */
+    static const uint32_t unmap_old[] = { 0x17fe68d0 }, unmap_new[] = { 0xd65f03c0 };
+    static const uint32_t look_old[] = { 0xaa0003e3, 0xf9407800, 0xb40003a0, 0xf941a000 };
+    static const uint32_t map_old[]  = { 0xb9413008, 0x7100005f, 0xb94003e9, 0x7a411900 };
+    uint32_t look_new[4], map_new[4];
+
+    if (!dl_iterate_phdr(find, NULL))
+        return;
+    if (memcmp((void *)(base + OFF_BIND), bind_old, sizeof(bind_old)) ||
+        memcmp((void *)(base + OFF_UNMAPSLICE), unmap_old, sizeof(unmap_old)) ||
+        memcmp((void *)(base + OFF_LOOKUP), look_old, sizeof(look_old)) ||
+        memcmp((void *)(base + OFF_MAPIMAGE), map_old, sizeof(map_old))) {
+        LOG("unexpected driver code, not patching\n");
+        return;
+    }
+    if (!(channel_fd = next("NvRmHost1xChannelGetFdPRIVATE")) ||
+        !(real_submit = next("NvRmHost1xChannelSubmitPRIVATE")) ||
+        !(get_fd = next("NvRmMemGetFd"))) {
+        LOG("host1x functions not found, not patching\n");
+        return;
+    }
+    get_handle        = (void *)(base + OFF_GETHANDLE);
+    vkvideofix_resume = base + OFF_MAPIMAGE + 16;
+    jump(look_new, picture_handle);
+    jump(map_new, vkvideofix_map_hook);
+    if (patch(base + OFF_MAPIMAGE, map_old, map_new, 4) ||
+        patch(base + OFF_LOOKUP, look_old, look_new, 4) ||
+        patch(base + OFF_UNMAPSLICE, unmap_old, unmap_new, 1) ||
+        patch(base + OFF_BIND, bind_old, bind_new, 1))
+        LOG("patching failed\n");
+    else
+        LOG("driver patched\n");
+    *(void **)(base + OFF_SUBMIT) = submit;
+}
+
+/* ---- the layer ---- */
+
+#define EXPORT __attribute__((visibility("default")))
+#define MAX_INSTANCES 16
+#define TEGRA_X1 0x92ba03d7u
+#define HEVC_MAX_WIDTH  4096
+#define HEVC_MAX_HEIGHT 2304
+
+/* Instances and their physical devices share the loader's dispatch table. */
+static struct { void *key; VkInstance instance; PFN_vkGetInstanceProcAddr next; } instances[MAX_INSTANCES];
+static struct { void *key; PFN_vkGetDeviceProcAddr next; } devices[64];
+static pthread_mutex_t layer_lock = PTHREAD_MUTEX_INITIALIZER;
+
+#define KEY(handle) (*(void **)(handle))
+
+static PFN_vkVoidFunction next_instance(void *handle, const char *name)
+{
+    PFN_vkGetInstanceProcAddr f = NULL;
+    VkInstance instance = VK_NULL_HANDLE;
+
+    pthread_mutex_lock(&layer_lock);
+    for (int i = 0; i < MAX_INSTANCES; i++)
+        if (instances[i].next && instances[i].key == KEY(handle)) {
+            f        = instances[i].next;
+            instance = instances[i].instance;
+        }
+    pthread_mutex_unlock(&layer_lock);
+    return f ? f(instance, name) : NULL;
+}
+
+/* The Tegra X1, driven by the driver version we know? */
+static int affected(VkPhysicalDevice dev)
+{
+    PFN_vkGetPhysicalDeviceProperties f = (void *)next_instance(dev, "vkGetPhysicalDeviceProperties");
+    VkPhysicalDeviceProperties p;
+
+    if (!f)
+        return 0;
+    f(dev, &p);
+    return p.vendorID == 0x10de && p.deviceID == TEGRA_X1 && dl_iterate_phdr(find, NULL);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+CreateInstance(const VkInstanceCreateInfo *info, const VkAllocationCallbacks *alloc, VkInstance *out)
+{
+    VkLayerInstanceCreateInfo *l = (void *)info->pNext;
+    PFN_vkGetInstanceProcAddr gipa;
+    VkResult r;
+
+    while (l && !(l->sType == VK_STRUCTURE_TYPE_LOADER_INSTANCE_CREATE_INFO && l->function == VK_LAYER_LINK_INFO))
+        l = (void *)l->pNext;
+    if (!l)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    verbose = getenv("VKVIDEOFIX_DEBUG") != NULL;
+    gipa    = l->u.pLayerInfo->pfnNextGetInstanceProcAddr;
+    l->u.pLayerInfo = l->u.pLayerInfo->pNext;
+
+    r = ((PFN_vkCreateInstance)gipa(VK_NULL_HANDLE, "vkCreateInstance"))(info, alloc, out);
+    if (r != VK_SUCCESS)
+        return r;
+    pthread_mutex_lock(&layer_lock);
+    for (int i = 0; i < MAX_INSTANCES; i++)
+        if (!instances[i].next || instances[i].key == KEY(*out)) {
+            instances[i].key      = KEY(*out);
+            instances[i].instance = *out;
+            instances[i].next     = gipa;
+            break;
+        }
+    pthread_mutex_unlock(&layer_lock);
+    return r;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+DestroyInstance(VkInstance instance, const VkAllocationCallbacks *alloc)
+{
+    PFN_vkDestroyInstance f;
+
+    if (!instance)
+        return;
+    f = (void *)next_instance(instance, "vkDestroyInstance");
+    pthread_mutex_lock(&layer_lock);
+    for (int i = 0; i < MAX_INSTANCES; i++)
+        if (instances[i].next && instances[i].key == KEY(instance))
+            memset(&instances[i], 0, sizeof(instances[i]));
+    pthread_mutex_unlock(&layer_lock);
+    if (f)
+        f(instance, alloc);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+EnumerateDeviceExtensionProperties(VkPhysicalDevice dev, const char *layer, uint32_t *count,
+                                   VkExtensionProperties *out)
+{
+    PFN_vkEnumerateDeviceExtensionProperties f;
+    VkExtensionProperties *all;
+    uint32_t n = 0, kept = 0;
+    VkResult r;
+
+    if (layer && !strcmp(layer, "VK_LAYER_SWITCHROOT_vkvideofix")) {
+        *count = 0;
+        return VK_SUCCESS;
+    }
+    f = (void *)next_instance(dev, "vkEnumerateDeviceExtensionProperties");
+    if (!f)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    if (layer || !affected(dev))
+        return f(dev, layer, count, out);
+
+    if ((r = f(dev, NULL, &n, NULL)) != VK_SUCCESS)
+        return r;
+    if (!(all = calloc(n + 1, sizeof(*all))))
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    if ((r = f(dev, NULL, &n, all)) == VK_SUCCESS) {
+        for (uint32_t i = 0; i < n; i++) {
+            if (!strcmp(all[i].extensionName, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME))
+                continue;
+            if (out && kept == *count) {
+                r = VK_INCOMPLETE;
+                break;
+            }
+            if (out)
+                out[kept] = all[i];
+            kept++;
+        }
+        *count = kept;
+    }
+    free(all);
+    return r;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+GetPhysicalDeviceVideoCapabilitiesKHR(VkPhysicalDevice dev, const VkVideoProfileInfoKHR *profile,
+                                      VkVideoCapabilitiesKHR *caps)
+{
+    PFN_vkGetPhysicalDeviceVideoCapabilitiesKHR f =
+        (void *)next_instance(dev, "vkGetPhysicalDeviceVideoCapabilitiesKHR");
+    VkResult r = f(dev, profile, caps);
+
+    if (r == VK_SUCCESS && profile->videoCodecOperation == VK_VIDEO_CODEC_OPERATION_DECODE_H265_BIT_KHR &&
+        affected(dev)) {
+        if (caps->maxCodedExtent.width > HEVC_MAX_WIDTH)
+            caps->maxCodedExtent.width = HEVC_MAX_WIDTH;
+        if (caps->maxCodedExtent.height > HEVC_MAX_HEIGHT)
+            caps->maxCodedExtent.height = HEVC_MAX_HEIGHT;
+    }
+    return r;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+CreateDevice(VkPhysicalDevice dev, const VkDeviceCreateInfo *info, const VkAllocationCallbacks *alloc,
+             VkDevice *out)
+{
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    PFN_vkCreateDevice f = (void *)next_instance(dev, "vkCreateDevice");
+    VkLayerDeviceCreateInfo *l = (void *)info->pNext;
+    PFN_vkGetDeviceProcAddr gdpa;
+    VkResult r;
+    int i;
+
+    while (l && !(l->sType == VK_STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO && l->function == VK_LAYER_LINK_INFO))
+        l = (void *)l->pNext;
+    if (!l || !f)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    gdpa = l->u.pLayerInfo->pfnNextGetDeviceProcAddr;
+    l->u.pLayerInfo = l->u.pLayerInfo->pNext;
+
+    for (uint32_t e = 0; e < info->enabledExtensionCount; e++)
+        if (!strcmp(info->ppEnabledExtensionNames[e], VK_KHR_VIDEO_QUEUE_EXTENSION_NAME) && affected(dev))
+            pthread_once(&once, apply);
+
+    r = f(dev, info, alloc, out);
+    if (r != VK_SUCCESS)
+        return r;
+    pthread_mutex_lock(&layer_lock);
+    for (i = 0; i < 64; i++)
+        if (!devices[i].next || devices[i].key == KEY(*out))
+            break;
+    if (i < 64) {
+        devices[i].key  = KEY(*out);
+        devices[i].next = gdpa;
+    }
+    pthread_mutex_unlock(&layer_lock);
+    return r;
+}
+
+static PFN_vkVoidFunction next_device(VkDevice dev, const char *name, int forget)
+{
+    PFN_vkGetDeviceProcAddr f = NULL;
+
+    pthread_mutex_lock(&layer_lock);
+    for (int i = 0; i < 64 && !f; i++)
+        if (devices[i].next && devices[i].key == KEY(dev)) {
+            f = devices[i].next;
+            if (forget)
+                devices[i].next = NULL;
+        }
+    pthread_mutex_unlock(&layer_lock);
+    return f ? f(dev, name) : NULL;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+DestroyDevice(VkDevice dev, const VkAllocationCallbacks *alloc)
+{
+    PFN_vkDestroyDevice f;
+
+    if (dev && (f = (void *)next_device(dev, "vkDestroyDevice", 1)))
+        f(dev, alloc);
+}
+
+static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
+layer_gdpa(VkDevice dev, const char *name)
+{
+    if (!strcmp(name, "vkGetDeviceProcAddr"))
+        return (PFN_vkVoidFunction)layer_gdpa;
+    if (!strcmp(name, "vkDestroyDevice"))
+        return (PFN_vkVoidFunction)DestroyDevice;
+    return next_device(dev, name, 0);
+}
+
+static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
+layer_gipa(VkInstance instance, const char *name)
+{
+    PFN_vkVoidFunction n;
+
+#define F(f) if (!strcmp(name, "vk" #f)) return (PFN_vkVoidFunction)f;
+    F(CreateInstance) F(DestroyInstance) F(CreateDevice) F(EnumerateDeviceExtensionProperties)
+    if (!strcmp(name, "vkGetInstanceProcAddr"))
+        return (PFN_vkVoidFunction)layer_gipa;
+    if (!strcmp(name, "vkGetDeviceProcAddr"))
+        return (PFN_vkVoidFunction)layer_gdpa;
+    if (!instance || !(n = next_instance(instance, name)))
+        return NULL;
+    F(GetPhysicalDeviceVideoCapabilitiesKHR)
+    return n;
+}
+
+EXPORT VKAPI_ATTR VkResult VKAPI_CALL
+vkNegotiateLoaderLayerInterfaceVersion(VkNegotiateLayerInterface *v)
+{
+    if (v->loaderLayerInterfaceVersion < 2)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    v->loaderLayerInterfaceVersion   = 2;
+    v->pfnGetInstanceProcAddr        = layer_gipa;
+    v->pfnGetDeviceProcAddr          = layer_gdpa;
+    v->pfnGetPhysicalDeviceProcAddr  = NULL;
+    return VK_SUCCESS;
+}
