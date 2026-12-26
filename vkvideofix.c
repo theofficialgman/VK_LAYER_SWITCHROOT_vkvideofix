@@ -387,6 +387,7 @@ static struct {
     void *key;
     PFN_vkGetDeviceProcAddr next;
     PFN_vkGetImageSubresourceLayout layout; /* set if the device needs fix 7 */
+    int below;                              /* other layers come after this one */
     struct vp9_device *vp9;                 /* set if VP9 decoding is enabled */
     PFN_vkQueueSubmit submit;               /* these are set if the device needs fix 8 */
     PFN_vkQueueSubmit2 submit2, submit2khr;
@@ -604,6 +605,26 @@ LOCKED(QueueSubmit2KHR, submit2khr, (VkQueue q, uint32_t n, const VkSubmitInfo2 
 LOCKED(QueueWaitIdle, queue_idle, (VkQueue q), (q), NULL)
 LOCKED(DeviceWaitIdle, device_idle, (VkDevice q), (q), NULL)
 
+/* A layer below this one may submit by itself, as vk_layer_tegra_dc_present does to show a picture. So the lock goes
+ * between the last layer and the driver: the last link of the loader's chain is pointed here while the device is made. */
+static PFN_vkGetDeviceProcAddr driver_gdpa; /* the loader's, the same for all devices */
+
+static PFN_vkVoidFunction locked_function(const char *name)
+{
+#define F(f) if (!strcmp(name, "vk" #f)) return (PFN_vkVoidFunction)f;
+    F(QueueSubmit) F(QueueSubmit2) F(QueueSubmit2KHR)
+    F(QueueWaitIdle) F(DeviceWaitIdle)
+#undef F
+    return NULL;
+}
+
+static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
+bottom_gdpa(VkDevice dev, const char *name)
+{
+    PFN_vkVoidFunction n = driver_gdpa(dev, name), f = n ? locked_function(name) : NULL;
+    return f ? f : n;
+}
+
 static VKAPI_ATTR VkResult VKAPI_CALL
 CreateDevice(VkPhysicalDevice dev, const VkDeviceCreateInfo *info, const VkAllocationCallbacks *alloc,
              VkDevice *out)
@@ -611,7 +632,8 @@ CreateDevice(VkPhysicalDevice dev, const VkDeviceCreateInfo *info, const VkAlloc
     static pthread_once_t once = PTHREAD_ONCE_INIT;
     PFN_vkCreateDevice f = (void *)next_instance(dev, "vkCreateDevice");
     VkLayerDeviceCreateInfo *l = (void *)info->pNext;
-    PFN_vkGetDeviceProcAddr gdpa;
+    VkLayerDeviceLink *last;
+    PFN_vkGetDeviceProcAddr gdpa, driver;
     VkDeviceCreateInfo ci = *info;
     const char *names[info->enabledExtensionCount + 1];
     struct vp9_device *v = NULL;
@@ -623,6 +645,9 @@ CreateDevice(VkPhysicalDevice dev, const VkDeviceCreateInfo *info, const VkAlloc
     if (!l || !f)
         return VK_ERROR_INITIALIZATION_FAILED;
     gdpa = l->u.pLayerInfo->pfnNextGetDeviceProcAddr;
+    for (last = l->u.pLayerInfo; last->pNext; last = last->pNext)
+        ;
+    driver = last->pfnNextGetDeviceProcAddr;
     l->u.pLayerInfo = l->u.pLayerInfo->pNext;
 
     for (uint32_t e = 0; e < info->enabledExtensionCount; e++)
@@ -648,7 +673,12 @@ CreateDevice(VkPhysicalDevice dev, const VkDeviceCreateInfo *info, const VkAlloc
     if (vp9 && !hevc)
         names[ci.enabledExtensionCount++] = VK_KHR_VIDEO_DECODE_H265_EXTENSION_NAME;
 
+    if (video && gdpa != driver) {
+        driver_gdpa = driver;
+        last->pfnNextGetDeviceProcAddr = bottom_gdpa;
+    }
     r = f(dev, &ci, alloc, out);
+    last->pfnNextGetDeviceProcAddr = driver;
     if (r != VK_SUCCESS)
         return r;
     if (vp9 && (v = calloc(1, sizeof(*v)))) {
@@ -669,15 +699,16 @@ CreateDevice(VkPhysicalDevice dev, const VkDeviceCreateInfo *info, const VkAlloc
     if (i < 64) {
         devices[i].key  = KEY(*out);
         devices[i].next = gdpa;
+        devices[i].below = gdpa != driver;
         devices[i].layout = video ? (void *)gdpa(*out, "vkGetImageSubresourceLayout") : NULL;
     }
     if (i < 64) {
         devices[i].vp9        = v;
-        devices[i].submit     = video ? (void *)gdpa(*out, "vkQueueSubmit") : NULL;
-        devices[i].submit2    = video ? (void *)gdpa(*out, "vkQueueSubmit2") : NULL;
-        devices[i].submit2khr = video ? (void *)gdpa(*out, "vkQueueSubmit2KHR") : NULL;
-        devices[i].queue_idle  = video ? (void *)gdpa(*out, "vkQueueWaitIdle") : NULL;
-        devices[i].device_idle = video ? (void *)gdpa(*out, "vkDeviceWaitIdle") : NULL;
+        devices[i].submit     = video ? (void *)driver(*out, "vkQueueSubmit") : NULL;
+        devices[i].submit2    = video ? (void *)driver(*out, "vkQueueSubmit2") : NULL;
+        devices[i].submit2khr = video ? (void *)driver(*out, "vkQueueSubmit2KHR") : NULL;
+        devices[i].queue_idle  = video ? (void *)driver(*out, "vkQueueWaitIdle") : NULL;
+        devices[i].device_idle = video ? (void *)driver(*out, "vkDeviceWaitIdle") : NULL;
     }
     pthread_mutex_unlock(&layer_lock);
     return r;
@@ -759,6 +790,18 @@ GetImageSubresourceLayout(VkDevice dev, VkImage image, const VkImageSubresource 
     next_layout(dev)(dev, image, &s, out);
 }
 
+static int layers_below(VkDevice dev)
+{
+    int below = 0;
+
+    pthread_mutex_lock(&layer_lock);
+    for (int i = 0; i < 64; i++)
+        if (devices[i].next && devices[i].key == KEY(dev))
+            below = devices[i].below;
+    pthread_mutex_unlock(&layer_lock);
+    return below;
+}
+
 static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
 layer_gdpa(VkDevice dev, const char *name)
 {
@@ -772,12 +815,8 @@ layer_gdpa(VkDevice dev, const char *name)
         return (PFN_vkVoidFunction)GetImageSubresourceLayout;
     if (device_vp9(dev) && (f = vp9_device_function(name)) && next_device(dev, name, 0))
         return f;
-    if (next_layout(dev) && next_device(dev, name, 0)) {
-#define F(f) if (!strcmp(name, "vk" #f)) return (PFN_vkVoidFunction)f;
-        F(QueueSubmit) F(QueueSubmit2) F(QueueSubmit2KHR)
-        F(QueueWaitIdle) F(DeviceWaitIdle)
-#undef F
-    }
+    if (next_layout(dev) && !layers_below(dev) && next_device(dev, name, 0) && (f = locked_function(name)))
+        return f;
     return next_device(dev, name, 0);
 }
 
