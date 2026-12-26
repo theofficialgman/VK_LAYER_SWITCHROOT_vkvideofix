@@ -691,6 +691,19 @@ struct vp9_device *device_vp9(void *handle)
     for (int i = 0; i < 64 && !v; i++)
         if (devices[i].next && devices[i].key == KEY(handle))
             v = devices[i].vp9;
+    /* Another layer's own command buffer may lack the loader's mark (it needs vkSetDeviceLoaderData;
+     * vk_layer_tegra_dc_present omits it). With one device there is no doubt whose it is. */
+    if (!v) {
+        int n = 0, known = 0;
+        for (int i = 0; i < 64; i++)
+            if (devices[i].next) {
+                n++;
+                known |= devices[i].key == KEY(handle);
+                v = devices[i].vp9;
+            }
+        if (n != 1 || known)
+            v = NULL;
+    }
     pthread_mutex_unlock(&layer_lock);
     return v;
 }
