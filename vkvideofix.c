@@ -40,6 +40,11 @@
  *    reports a maximum of 4096x4096, which it then refuses to create. A size
  *    that works is reported instead.
  *
+ * 7. For images with a DRM format modifier, vkGetImageSubresourceLayout answers
+ *    questions about memory plane 1 with the layout of plane 0. Firefox then
+ *    reads the colours from the brightness plane. The driver gives the right
+ *    answer for the format's plane 1, so that is asked instead.
+ *
  * 1-4 are patched in memory, when a device with VK_KHR_video_queue is created,
  * and only if the original code is found. Other drivers and GPUs are left alone.
  *
@@ -319,7 +324,11 @@ static void apply(void)
 
 /* Instances and their physical devices share the loader's dispatch table. */
 static struct { void *key; VkInstance instance; PFN_vkGetInstanceProcAddr next; } instances[MAX_INSTANCES];
-static struct { void *key; PFN_vkGetDeviceProcAddr next; } devices[64];
+static struct {
+    void *key;
+    PFN_vkGetDeviceProcAddr next;
+    PFN_vkGetImageSubresourceLayout layout; /* set if the device needs fix 7 */
+} devices[64];
 static pthread_mutex_t layer_lock = PTHREAD_MUTEX_INITIALIZER;
 
 #define KEY(handle) (*(void **)(handle))
@@ -466,7 +475,7 @@ CreateDevice(VkPhysicalDevice dev, const VkDeviceCreateInfo *info, const VkAlloc
     VkLayerDeviceCreateInfo *l = (void *)info->pNext;
     PFN_vkGetDeviceProcAddr gdpa;
     VkResult r;
-    int i;
+    int i, video = 0;
 
     while (l && !(l->sType == VK_STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO && l->function == VK_LAYER_LINK_INFO))
         l = (void *)l->pNext;
@@ -476,8 +485,10 @@ CreateDevice(VkPhysicalDevice dev, const VkDeviceCreateInfo *info, const VkAlloc
     l->u.pLayerInfo = l->u.pLayerInfo->pNext;
 
     for (uint32_t e = 0; e < info->enabledExtensionCount; e++)
-        if (!strcmp(info->ppEnabledExtensionNames[e], VK_KHR_VIDEO_QUEUE_EXTENSION_NAME) && affected(dev))
+        if (!strcmp(info->ppEnabledExtensionNames[e], VK_KHR_VIDEO_QUEUE_EXTENSION_NAME) && affected(dev)) {
             pthread_once(&once, apply);
+            video = 1;
+        }
 
     r = f(dev, info, alloc, out);
     if (r != VK_SUCCESS)
@@ -489,6 +500,7 @@ CreateDevice(VkPhysicalDevice dev, const VkDeviceCreateInfo *info, const VkAlloc
     if (i < 64) {
         devices[i].key  = KEY(*out);
         devices[i].next = gdpa;
+        devices[i].layout = video ? (void *)gdpa(*out, "vkGetImageSubresourceLayout") : NULL;
     }
     pthread_mutex_unlock(&layer_lock);
     return r;
@@ -518,6 +530,30 @@ DestroyDevice(VkDevice dev, const VkAllocationCallbacks *alloc)
         f(dev, alloc);
 }
 
+static PFN_vkGetImageSubresourceLayout next_layout(VkDevice dev)
+{
+    PFN_vkGetImageSubresourceLayout f = NULL;
+
+    pthread_mutex_lock(&layer_lock);
+    for (int i = 0; i < 64 && !f; i++)
+        if (devices[i].next && devices[i].key == KEY(dev))
+            f = devices[i].layout;
+    pthread_mutex_unlock(&layer_lock);
+    return f;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+GetImageSubresourceLayout(VkDevice dev, VkImage image, const VkImageSubresource *sub, VkSubresourceLayout *out)
+{
+    VkImageSubresource s = *sub;
+
+    if (s.aspectMask == VK_IMAGE_ASPECT_MEMORY_PLANE_1_BIT_EXT)
+        s.aspectMask = VK_IMAGE_ASPECT_PLANE_1_BIT;
+    else if (s.aspectMask == VK_IMAGE_ASPECT_MEMORY_PLANE_2_BIT_EXT)
+        s.aspectMask = VK_IMAGE_ASPECT_PLANE_2_BIT;
+    next_layout(dev)(dev, image, &s, out);
+}
+
 static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
 layer_gdpa(VkDevice dev, const char *name)
 {
@@ -525,6 +561,8 @@ layer_gdpa(VkDevice dev, const char *name)
         return (PFN_vkVoidFunction)layer_gdpa;
     if (!strcmp(name, "vkDestroyDevice"))
         return (PFN_vkVoidFunction)DestroyDevice;
+    if (!strcmp(name, "vkGetImageSubresourceLayout") && next_layout(dev))
+        return (PFN_vkVoidFunction)GetImageSubresourceLayout;
     return next_device(dev, name, 0);
 }
 
