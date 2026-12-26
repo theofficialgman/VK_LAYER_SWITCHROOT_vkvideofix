@@ -15,6 +15,7 @@ for n in $(seq "$N"); do
     -f framemd5 "$W/vk" >"$W/log" 2>&1 </dev/null; e=$?
   r=$(paste <(grep -v '^#' "$W/sw" | awk '{print $NF}') <(grep -v '^#' "$W/vk" | awk '{print $NF}') |
     awk 'NF==2&&$1==$2{n++;next}{if(!f)f=NR}END{print n+0" of "NR" exact"(f?", first wrong "f:"")}')
+  grep -vE "^vkvideofix: (picture|submit|driver|VP9: (up|session))|TEGRA" "$W/log" | sort | uniq -c | sort -rn | head -5 # anything unexpected
   s=$(grep -c "submit:" "$W/log"); echo "$(basename "$F") run $n: exit $e, $s hardware submits, $r"
   [ $e = 0 ] && [ "$s" -gt 0 ] && [[ $r != *wrong* ]] || bad=$((bad+1))
 done; echo "$bad bad runs of $N"; [ $bad = 0 ]

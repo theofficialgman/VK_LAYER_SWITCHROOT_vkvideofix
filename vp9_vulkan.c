@@ -27,6 +27,7 @@
 #pragma GCC visibility pop
 
 #define OFF_WRITER 0x17fe940 /* writes the commands of one picture */
+#define OFF_SLICE  0x17fdee0 /* reads the header of an HEVC slice */
 
 #define N(a) ((int)(sizeof(a) / sizeof(*(a))))
 #define ALIGN(x, a) (((x) + (a) - 1) & ~((uint64_t)(a) - 1))
@@ -126,6 +127,23 @@ __asm__(
 "   stp x27, x28, [sp, #64]\n     add x27, x0, #0xf8\n"
 "   adrp x16, vp9_writer_resume\n  ldr x16, [x16, :lo12:vp9_writer_resume]\n"
 "   br  x16\n");
+
+__attribute__((visibility("hidden"))) uintptr_t vp9_slice_resume;
+int vp9_original_slice(void *reader, void *slice) __attribute__((visibility("hidden")));
+__asm__(
+"   .text\n   .p2align 4\n   .hidden vp9_original_slice\n"
+"   .globl vp9_original_slice\nvp9_original_slice:\n"
+"   stp x19, x20, [sp, #-32]!\n  add x2, x0, #0x4c\n"
+"   mov w20, #1\n                stp x21, x30, [sp, #16]\n"
+"   adrp x16, vp9_slice_resume\n  ldr x16, [x16, :lo12:vp9_slice_resume]\n"
+"   br  x16\n");
+
+/* vkCmdDecodeVideoKHR reads the bitstream as HEVC. "Not a slice" does no harm. */
+static __thread int recording; /* a VP9 frame */
+static int slice(void *reader, void *slice)
+{
+    return recording ? 0 : vp9_original_slice(reader, slice);
+}
 
 static int fail(const char *why)
 {
@@ -308,12 +326,19 @@ static int writer(char *dec, char *desc, char *surf, struct emitter *e)
 
 int vp9_patch(uintptr_t base)
 {
-    static const uint32_t old[] = { 0xa9b653f3, 0xaa0103f4, 0xa90473fb, 0x9103e01b };
+    static const uint32_t writer_old[] = { 0xa9b653f3, 0xaa0103f4, 0xa90473fb, 0x9103e01b };
+    static const uint32_t slice_old[]  = { 0xa9be53f3, 0x91013002, 0x52800034, 0xa9017bf5 };
     uint32_t code[4];
 
+    if (memcmp((void *)(base + OFF_WRITER), writer_old, 16) || memcmp((void *)(base + OFF_SLICE), slice_old, 16))
+        return -1;
     vp9_writer_resume = base + OFF_WRITER + 16;
+    vp9_slice_resume  = base + OFF_SLICE + 16;
+    jump(code, slice);
+    if (patch(base + OFF_SLICE, slice_old, code, 4))
+        return -1;
     jump(code, writer);
-    return patch(base + OFF_WRITER, old, code, 4);
+    return patch(base + OFF_WRITER, writer_old, code, 4);
 }
 
 /* ---- VP9 profiles as HEVC profiles ---- */
@@ -874,7 +899,9 @@ CmdDecodeVideoKHR(VkCommandBuffer cb, const VkVideoDecodeInfoKHR *info)
         setup.pNext = &dpb;
         i.pSetupReferenceSlot = &setup;
     }
+    recording = 1;
     d->CmdDecodeVideoKHR(cb, &i);
+    recording = 0;
 }
 
 /* ---- submitting ---- */

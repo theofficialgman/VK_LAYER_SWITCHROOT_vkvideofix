@@ -46,6 +46,17 @@
  *    reads the colours from the brightness plane. The driver gives the right
  *    answer for the format's plane 1, so that is asked instead.
  *
+ * 8. The graphics and the video queue share one "wait for this first" fence. A
+ *    video submit closes it and only forgets it 1-2 ms later, so a graphics
+ *    submit or a wait for idle in another thread uses it after it was freed and
+ *    crashes. Submits and waits for idle take turns. Seen with mpv 0.41,
+ *    libplacebo 6.338 and FFmpeg 8, not with mpv 0.42, libplacebo 7.387 and
+ *    FFmpeg 9.1.
+ *
+ * 9. The driver has 8 command buffers for video. To reuse one it waits for the
+ *    last picture submitted instead of the one that used the buffer, so from
+ *    the ninth on pictures are decoded one at a time. The wait is corrected.
+ *
  * It also adds VK_KHR_video_decode_vp9: see vp9_vulkan.c.
  *
  * 1-4 are patched in memory, when a device with VK_KHR_video_queue is created,
@@ -75,6 +86,8 @@
 #define OFF_MAPIMAGE 0x17928d0  /* map memory into the image's own range */
 #define OFF_LOOKUP   0x17f3b90  /* picture handle lookup */
 #define OFF_GETHANDLE 0x178d740 /* handle of a memory object */
+#define OFF_WAIT     0x222b9c8  /* jump slot of NvRmChannelSyncPointWaitmexTimeout */
+#define OFF_WAITRET  0x17fcf28  /* where it returns to when waiting for a command buffer */
 #define OFF_SUBMIT   0x222b718  /* jump slot of NvRmHost1xChannelSubmitPRIVATE */
 
 int verbose;
@@ -230,6 +243,39 @@ static int (*real_submit)(void *, const struct cmd *, uint32_t, void *, void *,
                           const struct reloc *, void *, void *, uint32_t, void *,
                           void *, uint32_t, void *);
 
+/* Fix 8: what the last submits of a video queue set the chip's counter to when they are done */
+#define RING 16
+static struct video_queue { VkQueue queue; uint32_t id, n, done[RING]; } video_queues[8];
+static __thread VkQueue submitting; /* set while submit_lock is held */
+
+static void submitted(uint32_t id, uint32_t done)
+{
+    struct video_queue *v = NULL;
+    for (int i = 0; i < 8 && !v; i++)
+        if (!video_queues[i].queue || video_queues[i].queue == submitting)
+            v = &video_queues[i];
+    if (!submitting || !v)
+        return;
+    if (!v->queue || v->id != id)
+        *v = (struct video_queue){ submitting, id };
+    v->done[v->n++ % RING] = done;
+}
+
+/* Fix 9: x20 of the caller is the driver's channel object: +300 the counter, +304 what the last submit sets it to, +388 the
+ * number of command buffers, +1436 the one it wants to use, +392 (32 bytes apart) what their last submits set the counter to */
+static int (*real_wait)(void *, uint32_t, uint32_t, void *, uint32_t, void *, void *);
+__asm__(".text\n.type vkvideofix_wait, %function\nvkvideofix_wait: mov x7, x20\n b vkvideofix_wait_c\n");
+extern void vkvideofix_wait(void) __attribute__((visibility("hidden")));
+
+__attribute__((used, visibility("hidden"))) int
+vkvideofix_wait_c(void *ch, uint32_t id, uint32_t thresh, void *a3, uint32_t timeout, void *value, void *time, const uint32_t *obj)
+{
+    if ((uintptr_t)__builtin_return_address(0) == base + OFF_WAITRET &&
+        obj[300 / 4] == id && obj[304 / 4] == thresh && obj[1436 / 4] < obj[388 / 4])
+        thresh = obj[392 / 4 + obj[1436 / 4] * 8];
+    return real_wait(ch, id, thresh, a3, timeout, value, time);
+}
+
 static uint32_t pin(struct pins *p, uint32_t handle)
 {
     struct register_buffer r = { 0 };
@@ -273,6 +319,8 @@ static int submit(void *ch, const struct cmd *cmds, uint32_t ncmds, void *a3, vo
 
     ret = real_submit(ch, c, ncmds, a3, a4, r, a6, a7, nrelocs,
                       thresholds, syncpts, nsyncpts, s4);
+    if (!ret && nsyncpts)
+        submitted(*(uint32_t *)syncpts, *(uint32_t *)thresholds);
     LOG("submit: %u commands, %u relocs, %d buffers: ret %#x\n", ncmds, nrelocs, p.n, ret);
 
     /* running jobs hold their own references */
@@ -302,6 +350,7 @@ static void apply(void)
         return;
     }
     if (!(channel_fd = next("NvRmHost1xChannelGetFdPRIVATE")) ||
+        !(real_wait = next("NvRmChannelSyncPointWaitmexTimeout")) ||
         !(real_submit = next("NvRmHost1xChannelSubmitPRIVATE")) ||
         !(get_fd = next("NvRmMemGetFd"))) {
         LOG("host1x functions not found, not patching\n");
@@ -321,6 +370,7 @@ static void apply(void)
     if (!(have_vp9 = !vp9_patch(base)))
         LOG("no VP9: unexpected driver code\n");
     *(void **)(base + OFF_SUBMIT) = submit;
+    *(void **)(base + OFF_WAIT)   = vkvideofix_wait;
 }
 
 /* ---- the layer ---- */
@@ -338,6 +388,10 @@ static struct {
     PFN_vkGetDeviceProcAddr next;
     PFN_vkGetImageSubresourceLayout layout; /* set if the device needs fix 7 */
     struct vp9_device *vp9;                 /* set if VP9 decoding is enabled */
+    PFN_vkQueueSubmit submit;               /* these are set if the device needs fix 8 */
+    PFN_vkQueueSubmit2 submit2, submit2khr;
+    PFN_vkQueueWaitIdle queue_idle;
+    PFN_vkDeviceWaitIdle device_idle;
 } devices[64];
 static pthread_mutex_t layer_lock = PTHREAD_MUTEX_INITIALIZER;
 
@@ -495,6 +549,61 @@ GetPhysicalDeviceVideoCapabilitiesKHR(VkPhysicalDevice dev, const VkVideoProfile
     return r;
 }
 
+/* Fix 8: one submit or wait for idle at a time (not presenting: that costs 4K60 frames and isn't needed) */
+static pthread_mutex_t submit_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* When all command buffers are in use the driver waits for one inside vkQueueSubmit. With the lock held that would stop
+ * the display too, so wait here first, until few enough pictures are waiting. Not many more than the decoder needs to stay
+ * busy: FFmpeg would then wait in vkWaitForFences, where the driver uses a whole CPU core. */
+#define MAX_WAITING 3
+static void wait_for_room(VkQueue q)
+{
+    struct { uint32_t id, thresh; int32_t timeout; uint32_t value; } w = { .timeout = 200 };
+    static int fd = -1;
+    int wait = 0;
+
+    pthread_mutex_lock(&submit_lock);
+    if (fd < 0)
+        fd = open("/dev/nvhost-ctrl", O_RDWR | O_CLOEXEC);
+    for (int i = 0; i < 8; i++) {
+        struct video_queue *v = &video_queues[i];
+        if (v->queue == q && v->n > MAX_WAITING) {
+            w.id     = v->id;
+            w.thresh = v->done[(v->n - 1 - MAX_WAITING) % RING];
+            wait     = 1;
+        }
+    }
+    pthread_mutex_unlock(&submit_lock);
+    if (wait && fd >= 0)
+        ioctl(fd, _IOWR('H', 6, w), &w); /* NVHOST_IOCTL_CTRL_SYNCPT_WAITEX */
+}
+
+#define LOCKED(name, field, params, args, queue) \
+static VKAPI_ATTR VkResult VKAPI_CALL \
+name params \
+{ \
+    PFN_vk##name f = NULL; \
+    VkResult r; \
+    pthread_mutex_lock(&layer_lock); \
+    for (int i = 0; i < 64 && !f; i++) \
+        if (devices[i].next && devices[i].key == KEY(q)) \
+            f = devices[i].field; \
+    pthread_mutex_unlock(&layer_lock); \
+    if (queue) \
+        wait_for_room(queue); \
+    pthread_mutex_lock(&submit_lock); \
+    submitting = queue; \
+    r = f args; \
+    submitting = NULL; \
+    pthread_mutex_unlock(&submit_lock); \
+    return r; \
+}
+LOCKED(QueueSubmit, submit, (VkQueue q, uint32_t n, const VkSubmitInfo *s, VkFence f_), (q, n, s, f_), q)
+LOCKED(QueueSubmit2, submit2, (VkQueue q, uint32_t n, const VkSubmitInfo2 *s, VkFence f_), (q, n, s, f_), q)
+LOCKED(QueueSubmit2KHR, submit2khr, (VkQueue q, uint32_t n, const VkSubmitInfo2 *s, VkFence f_), (q, n, s, f_), q)
+LOCKED(QueueWaitIdle, queue_idle, (VkQueue q), (q), NULL)
+LOCKED(DeviceWaitIdle, device_idle, (VkDevice q), (q), NULL)
+
 static VKAPI_ATTR VkResult VKAPI_CALL
 CreateDevice(VkPhysicalDevice dev, const VkDeviceCreateInfo *info, const VkAllocationCallbacks *alloc,
              VkDevice *out)
@@ -547,6 +656,11 @@ CreateDevice(VkPhysicalDevice dev, const VkDeviceCreateInfo *info, const VkAlloc
 #define F(name) v->name = (void *)gdpa(*out, "vk" #name);
         DEVICE_FUNCTIONS(F)
 #undef F
+        v->QueueSubmit = QueueSubmit;
+        if (v->QueueSubmit2)
+            v->QueueSubmit2 = QueueSubmit2;
+        if (v->QueueSubmit2KHR)
+            v->QueueSubmit2KHR = QueueSubmit2KHR;
     }
     pthread_mutex_lock(&layer_lock);
     for (i = 0; i < 64; i++)
@@ -557,8 +671,14 @@ CreateDevice(VkPhysicalDevice dev, const VkDeviceCreateInfo *info, const VkAlloc
         devices[i].next = gdpa;
         devices[i].layout = video ? (void *)gdpa(*out, "vkGetImageSubresourceLayout") : NULL;
     }
-    if (i < 64)
-        devices[i].vp9 = v;
+    if (i < 64) {
+        devices[i].vp9        = v;
+        devices[i].submit     = video ? (void *)gdpa(*out, "vkQueueSubmit") : NULL;
+        devices[i].submit2    = video ? (void *)gdpa(*out, "vkQueueSubmit2") : NULL;
+        devices[i].submit2khr = video ? (void *)gdpa(*out, "vkQueueSubmit2KHR") : NULL;
+        devices[i].queue_idle  = video ? (void *)gdpa(*out, "vkQueueWaitIdle") : NULL;
+        devices[i].device_idle = video ? (void *)gdpa(*out, "vkDeviceWaitIdle") : NULL;
+    }
     pthread_mutex_unlock(&layer_lock);
     return r;
 }
@@ -639,6 +759,12 @@ layer_gdpa(VkDevice dev, const char *name)
         return (PFN_vkVoidFunction)GetImageSubresourceLayout;
     if (device_vp9(dev) && (f = vp9_device_function(name)) && next_device(dev, name, 0))
         return f;
+    if (next_layout(dev) && next_device(dev, name, 0)) {
+#define F(f) if (!strcmp(name, "vk" #f)) return (PFN_vkVoidFunction)f;
+        F(QueueSubmit) F(QueueSubmit2) F(QueueSubmit2KHR)
+        F(QueueWaitIdle) F(DeviceWaitIdle)
+#undef F
+    }
     return next_device(dev, name, 0);
 }
 
