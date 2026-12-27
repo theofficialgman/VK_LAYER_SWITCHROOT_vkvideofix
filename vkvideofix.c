@@ -376,25 +376,41 @@ static void apply(void)
 /* ---- the layer ---- */
 
 #define EXPORT __attribute__((visibility("default")))
-#define MAX_INSTANCES 16
 #define TEGRA_X1 0x92ba03d7u
 #define HEVC_MAX_WIDTH  4096
 #define HEVC_MAX_HEIGHT 2304
 
 /* Instances and their physical devices share the loader's dispatch table. */
-static struct { void *key; VkInstance instance; PFN_vkGetInstanceProcAddr next; } instances[MAX_INSTANCES];
+static struct { void *key; VkInstance instance; PFN_vkGetInstanceProcAddr next; } *instances; /* these two grow as needed */
+static int n_instances, n_devices;
 static struct {
     void *key;
     PFN_vkGetDeviceProcAddr next;
-    PFN_vkGetImageSubresourceLayout layout; /* set if the device needs fix 7 */
     int below;                              /* other layers come after this one */
-    struct vp9_device *vp9;                 /* set if VP9 decoding is enabled */
-    PFN_vkQueueSubmit submit;               /* these are set if the device needs fix 8 */
+    int video, has_vp9;                     /* the device needs the fixes; VP9 decoding is enabled */
+    /* The functions below are set for all devices: some programs (the conformance tests) use the functions of one
+     * device with another, so ours can be called for a device that does not need them. */
+    PFN_vkGetImageSubresourceLayout layout;
+    struct vp9_device *vp9;
+    PFN_vkQueueSubmit submit;
     PFN_vkQueueSubmit2 submit2, submit2khr;
     PFN_vkQueueWaitIdle queue_idle;
     PFN_vkDeviceWaitIdle device_idle;
-} devices[64];
+} *devices;
 static pthread_mutex_t layer_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* Double a table, the new half empty. 0: no memory. Call with layer_lock held. */
+static int grow(void *table, int *n, size_t size)
+{
+    void **t = table, *p = realloc(*t, (*n ? *n * 2 : 16) * size);
+
+    if (!p)
+        return 0;
+    memset((char *)p + *n * size, 0, (*n ? *n : 16) * size);
+    *t = p;
+    *n = *n ? *n * 2 : 16;
+    return 1;
+}
 
 #define KEY(handle) (*(void **)(handle))
 
@@ -404,7 +420,7 @@ PFN_vkVoidFunction next_instance(void *handle, const char *name)
     VkInstance instance = VK_NULL_HANDLE;
 
     pthread_mutex_lock(&layer_lock);
-    for (int i = 0; i < MAX_INSTANCES; i++)
+    for (int i = 0; i < n_instances; i++)
         if (instances[i].next && instances[i].key == KEY(handle)) {
             f        = instances[i].next;
             instance = instances[i].instance;
@@ -444,14 +460,21 @@ CreateInstance(const VkInstanceCreateInfo *info, const VkAllocationCallbacks *al
     if (r != VK_SUCCESS)
         return r;
     pthread_mutex_lock(&layer_lock);
-    for (int i = 0; i < MAX_INSTANCES; i++)
-        if (!instances[i].next || instances[i].key == KEY(*out)) {
-            instances[i].key      = KEY(*out);
-            instances[i].instance = *out;
-            instances[i].next     = gipa;
-            break;
-        }
+    int i = 0;
+    while (i < n_instances && instances[i].next && instances[i].key != KEY(*out))
+        i++;
+    if (i < n_instances || grow(&instances, &n_instances, sizeof(*instances))) {
+        instances[i].key      = KEY(*out);
+        instances[i].instance = *out;
+        instances[i].next     = gipa;
+    } else {
+        r = VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
     pthread_mutex_unlock(&layer_lock);
+    if (r != VK_SUCCESS) {
+        ((PFN_vkDestroyInstance)gipa(*out, "vkDestroyInstance"))(*out, alloc);
+        *out = VK_NULL_HANDLE;
+    }
     return r;
 }
 
@@ -464,7 +487,7 @@ DestroyInstance(VkInstance instance, const VkAllocationCallbacks *alloc)
         return;
     f = (void *)next_instance(instance, "vkDestroyInstance");
     pthread_mutex_lock(&layer_lock);
-    for (int i = 0; i < MAX_INSTANCES; i++)
+    for (int i = 0; i < n_instances; i++)
         if (instances[i].next && instances[i].key == KEY(instance))
             memset(&instances[i], 0, sizeof(instances[i]));
     pthread_mutex_unlock(&layer_lock);
@@ -586,7 +609,7 @@ name params \
     PFN_vk##name f = NULL; \
     VkResult r; \
     pthread_mutex_lock(&layer_lock); \
-    for (int i = 0; i < 64 && !f; i++) \
+    for (int i = 0; i < n_devices && !f; i++) \
         if (devices[i].next && devices[i].key == KEY(q)) \
             f = devices[i].field; \
     pthread_mutex_unlock(&layer_lock); \
@@ -681,36 +704,44 @@ CreateDevice(VkPhysicalDevice dev, const VkDeviceCreateInfo *info, const VkAlloc
     last->pfnNextGetDeviceProcAddr = driver;
     if (r != VK_SUCCESS)
         return r;
-    if (vp9 && (v = calloc(1, sizeof(*v)))) {
+    if ((v = calloc(1, sizeof(*v)))) {
         v->device = *out;
 #define F(name) v->name = (void *)gdpa(*out, "vk" #name);
         DEVICE_FUNCTIONS(F)
 #undef F
-        v->QueueSubmit = QueueSubmit;
-        if (v->QueueSubmit2)
+        if (vp9)
+            v->QueueSubmit = QueueSubmit;
+        if (vp9 && v->QueueSubmit2)
             v->QueueSubmit2 = QueueSubmit2;
-        if (v->QueueSubmit2KHR)
+        if (vp9 && v->QueueSubmit2KHR)
             v->QueueSubmit2KHR = QueueSubmit2KHR;
     }
     pthread_mutex_lock(&layer_lock);
-    for (i = 0; i < 64; i++)
+    for (i = 0; i < n_devices; i++)
         if (!devices[i].next || devices[i].key == KEY(*out))
             break;
-    if (i < 64) {
+    if (v && (i < n_devices || grow(&devices, &n_devices, sizeof(*devices)))) {
         devices[i].key  = KEY(*out);
         devices[i].next = gdpa;
         devices[i].below = gdpa != driver;
-        devices[i].layout = video ? (void *)gdpa(*out, "vkGetImageSubresourceLayout") : NULL;
-    }
-    if (i < 64) {
+        devices[i].video      = video;
+        devices[i].has_vp9    = vp9;
+        devices[i].layout     = (void *)gdpa(*out, "vkGetImageSubresourceLayout");
         devices[i].vp9        = v;
-        devices[i].submit     = video ? (void *)driver(*out, "vkQueueSubmit") : NULL;
-        devices[i].submit2    = video ? (void *)driver(*out, "vkQueueSubmit2") : NULL;
-        devices[i].submit2khr = video ? (void *)driver(*out, "vkQueueSubmit2KHR") : NULL;
-        devices[i].queue_idle  = video ? (void *)driver(*out, "vkQueueWaitIdle") : NULL;
-        devices[i].device_idle = video ? (void *)driver(*out, "vkDeviceWaitIdle") : NULL;
+        devices[i].submit     = (void *)driver(*out, "vkQueueSubmit");
+        devices[i].submit2    = (void *)driver(*out, "vkQueueSubmit2");
+        devices[i].submit2khr = (void *)driver(*out, "vkQueueSubmit2KHR");
+        devices[i].queue_idle  = (void *)driver(*out, "vkQueueWaitIdle");
+        devices[i].device_idle = (void *)driver(*out, "vkDeviceWaitIdle");
+    } else {
+        r = VK_ERROR_OUT_OF_HOST_MEMORY;
     }
     pthread_mutex_unlock(&layer_lock);
+    if (r != VK_SUCCESS) {
+        free(v);
+        ((PFN_vkDestroyDevice)gdpa(*out, "vkDestroyDevice"))(*out, alloc);
+        *out = VK_NULL_HANDLE;
+    }
     return r;
 }
 
@@ -719,14 +750,14 @@ struct vp9_device *device_vp9(void *handle)
     struct vp9_device *v = NULL;
 
     pthread_mutex_lock(&layer_lock);
-    for (int i = 0; i < 64 && !v; i++)
+    for (int i = 0; i < n_devices && !v; i++)
         if (devices[i].next && devices[i].key == KEY(handle))
             v = devices[i].vp9;
     /* Another layer's own command buffer may lack the loader's mark (it needs vkSetDeviceLoaderData;
      * vk_layer_tegra_dc_present omits it). With one device there is no doubt whose it is. */
     if (!v) {
         int n = 0, known = 0;
-        for (int i = 0; i < 64; i++)
+        for (int i = 0; i < n_devices; i++)
             if (devices[i].next) {
                 n++;
                 known |= devices[i].key == KEY(handle);
@@ -744,7 +775,7 @@ static PFN_vkVoidFunction next_device(VkDevice dev, const char *name, int forget
     PFN_vkGetDeviceProcAddr f = NULL;
 
     pthread_mutex_lock(&layer_lock);
-    for (int i = 0; i < 64 && !f; i++)
+    for (int i = 0; i < n_devices && !f; i++)
         if (devices[i].next && devices[i].key == KEY(dev)) {
             f = devices[i].next;
             if (forget) {
@@ -771,7 +802,7 @@ static PFN_vkGetImageSubresourceLayout next_layout(VkDevice dev)
     PFN_vkGetImageSubresourceLayout f = NULL;
 
     pthread_mutex_lock(&layer_lock);
-    for (int i = 0; i < 64 && !f; i++)
+    for (int i = 0; i < n_devices && !f; i++)
         if (devices[i].next && devices[i].key == KEY(dev))
             f = devices[i].layout;
     pthread_mutex_unlock(&layer_lock);
@@ -790,32 +821,35 @@ GetImageSubresourceLayout(VkDevice dev, VkImage image, const VkImageSubresource 
     next_layout(dev)(dev, image, &s, out);
 }
 
-static int layers_below(VkDevice dev)
+static void device_needs(VkDevice dev, int *video, int *vp9, int *below)
 {
-    int below = 0;
-
+    *video = *vp9 = *below = 0;
     pthread_mutex_lock(&layer_lock);
-    for (int i = 0; i < 64; i++)
-        if (devices[i].next && devices[i].key == KEY(dev))
-            below = devices[i].below;
+    for (int i = 0; i < n_devices; i++)
+        if (devices[i].next && devices[i].key == KEY(dev)) {
+            *video = devices[i].video;
+            *vp9   = devices[i].has_vp9;
+            *below = devices[i].below;
+        }
     pthread_mutex_unlock(&layer_lock);
-    return below;
 }
 
 static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
 layer_gdpa(VkDevice dev, const char *name)
 {
     PFN_vkVoidFunction f;
+    int video, vp9, below;
 
     if (!strcmp(name, "vkGetDeviceProcAddr"))
         return (PFN_vkVoidFunction)layer_gdpa;
     if (!strcmp(name, "vkDestroyDevice"))
         return (PFN_vkVoidFunction)DestroyDevice;
-    if (!strcmp(name, "vkGetImageSubresourceLayout") && next_layout(dev))
+    device_needs(dev, &video, &vp9, &below);
+    if (video && !strcmp(name, "vkGetImageSubresourceLayout"))
         return (PFN_vkVoidFunction)GetImageSubresourceLayout;
-    if (device_vp9(dev) && (f = vp9_device_function(name)) && next_device(dev, name, 0))
+    if (vp9 && (f = vp9_device_function(name)) && next_device(dev, name, 0))
         return f;
-    if (next_layout(dev) && !layers_below(dev) && next_device(dev, name, 0) && (f = locked_function(name)))
+    if (video && !below && next_device(dev, name, 0) && (f = locked_function(name)))
         return f;
     return next_device(dev, name, 0);
 }

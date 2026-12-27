@@ -35,7 +35,7 @@ struct vp9_device {
 };
 
 PFN_vkVoidFunction next_instance(void *handle, const char *name);
-struct vp9_device *device_vp9(void *handle); /* of a device, queue or command buffer; NULL: no VP9 */
+struct vp9_device *device_vp9(void *handle); /* of a device, queue or command buffer */
 int affected(VkPhysicalDevice dev);
 int patch(uintptr_t addr, const uint32_t *expect, const uint32_t *code, int n);
 void jump(uint32_t code[4], void *to);
