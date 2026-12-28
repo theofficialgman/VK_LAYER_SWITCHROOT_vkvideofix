@@ -688,6 +688,8 @@ CreateVideoSessionKHR(VkDevice dev, const VkVideoSessionCreateInfoKHR *info, con
     i.pStdHeaderVersion      = &std;
     i.maxCodedExtent.width   = ALIGN(info->maxCodedExtent.width, 16);
     i.maxCodedExtent.height  = ALIGN(info->maxCodedExtent.height, 16);
+    if (!i.maxDpbSlots)
+        i.maxDpbSlots = 1; /* see CmdDecodeVideoKHR */
     if ((r = d->CreateVideoSessionKHR(dev, &i, alloc, out)) != VK_SUCCESS)
         return r;
     if (!(s = calloc(1, sizeof(*s)))) {
@@ -897,6 +899,11 @@ CmdDecodeVideoKHR(VkCommandBuffer cb, const VkVideoDecodeInfoKHR *info)
         f->target   = info->pSetupReferenceSlot->slotIndex;
         setup       = *info->pSetupReferenceSlot;
         setup.pNext = &dpb;
+        i.pSetupReferenceSlot = &setup;
+    } else {
+        /* a frame that is never referenced needs no slot, but the driver silently skips it without one */
+        setup = (VkVideoReferenceSlotInfoKHR){ VK_STRUCTURE_TYPE_VIDEO_REFERENCE_SLOT_INFO_KHR, &dpb, 0,
+                                               &info->dstPictureResource };
         i.pSetupReferenceSlot = &setup;
     }
     recording = 1;
