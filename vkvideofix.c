@@ -56,9 +56,14 @@
  *    last picture submitted instead of the one that used the buffer, so from
  *    the ninth on pictures are decoded one at a time. The wait is corrected.
  *
+ * 10. The memory of decode status queries is cached by the CPU, which can't see
+ *    what the decoder writes on this chip, and the driver doesn't invalidate it.
+ *    A program that waits for the status hangs. The memory type is replaced by
+ *    the uncached one.
+ *
  * It also adds VK_KHR_video_decode_vp9: see vp9_vulkan.c.
  *
- * 1-4 are patched in memory, when a device with VK_KHR_video_queue is created,
+ * 1-4 and 10 are patched in memory, when a device with VK_KHR_video_queue is created,
  * and only if the original code is found. Other drivers and GPUs are left alone.
  *
  * VKVIDEOFIX_DEBUG=1 prints what it does; DISABLE_VKVIDEOFIX=1 turns it off.
@@ -82,6 +87,7 @@
 #define DRIVER       "libnvidia-glcore.so.540.5.0"
 #define OFF_BIND     0x17f2bd0  /* ldr x1, [x19, #256] */
 #define OFF_UNMAPSLICE 0x17f3e90 /* unmap after vkCmdDecodeVideoKHR read the slices */
+#define OFF_QUERYTYPE 0x17f6340 /* picks the memory type of decode status queries */
 #define OFF_MAPIMAGE 0x17928d0  /* map memory into the image's own range */
 #define OFF_LOOKUP   0x17f3b90  /* picture handle lookup */
 #define OFF_GETHANDLE 0x178d740 /* handle of a memory object */
@@ -335,6 +341,8 @@ static void apply(void)
     static const uint32_t bind_old[] = { 0xf9408261 }, bind_new[] = { 0xaa1403e1 };
     /* slice memory: do not unmap what the app may have mapped */
     static const uint32_t unmap_old[] = { 0x17fe68d0 }, unmap_new[] = { 0xd65f03c0 };
+    /* memory type 1: visible to the CPU, coherent, not cached */
+    static const uint32_t query_old[] = { 0x97fe05d0 }, query_new[] = { 0x52800020 };
     static const uint32_t look_old[] = { 0xaa0003e3, 0xf9407800, 0xb40003a0, 0xf941a000 };
     static const uint32_t map_old[]  = { 0xb9413008, 0x7100005f, 0xb94003e9, 0x7a411900 };
     uint32_t look_new[4], map_new[4];
@@ -343,6 +351,7 @@ static void apply(void)
         return;
     if (memcmp((void *)(base + OFF_BIND), bind_old, sizeof(bind_old)) ||
         memcmp((void *)(base + OFF_UNMAPSLICE), unmap_old, sizeof(unmap_old)) ||
+        memcmp((void *)(base + OFF_QUERYTYPE), query_old, sizeof(query_old)) ||
         memcmp((void *)(base + OFF_LOOKUP), look_old, sizeof(look_old)) ||
         memcmp((void *)(base + OFF_MAPIMAGE), map_old, sizeof(map_old))) {
         LOG("unexpected driver code, not patching\n");
@@ -362,6 +371,7 @@ static void apply(void)
     if (patch(base + OFF_MAPIMAGE, map_old, map_new, 4) ||
         patch(base + OFF_LOOKUP, look_old, look_new, 4) ||
         patch(base + OFF_UNMAPSLICE, unmap_old, unmap_new, 1) ||
+        patch(base + OFF_QUERYTYPE, query_old, query_new, 1) ||
         patch(base + OFF_BIND, bind_old, bind_new, 1))
         LOG("patching failed\n");
     else
