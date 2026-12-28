@@ -33,9 +33,8 @@
  *    the commands. NvRmHost1xChannelSubmitPRIVATE is wrapped to register each
  *    distinct buffer once per submit.
  *
- * 5. VK_EXT_external_memory_host imports ordinary cached memory as "coherent".
- *    It is not on this chip, so the CPU reads stale cache lines. The extension
- *    is hidden; programs fall back to a copy.
+ * 5. Not in this layer any more: it hid VK_EXT_external_memory_host, which the
+ *    driver offers with "coherent" memory that isn't. aliasfix corrects that.
  *
  * 6. HEVC sessions are limited by their number of macroblocks, but the driver
  *    reports a maximum of 4096x4096, which it then refuses to create. A size
@@ -495,15 +494,13 @@ DestroyInstance(VkInstance instance, const VkAllocationCallbacks *alloc)
         f(instance, alloc);
 }
 
-/* Hide external_memory_host, offer VP9 next to HEVC */
+/* Offer VP9 next to HEVC */
 static uint32_t edit_extensions(VkExtensionProperties *e, uint32_t n)
 {
     uint32_t kept = 0;
     int hevc = 0, vp9 = 0;
 
     for (uint32_t i = 0; i < n; i++) {
-        if (!strcmp(e[i].extensionName, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME))
-            continue;
         hevc |= !strcmp(e[i].extensionName, VK_KHR_VIDEO_DECODE_H265_EXTENSION_NAME);
         vp9  |= !strcmp(e[i].extensionName, VK_KHR_VIDEO_DECODE_VP9_EXTENSION_NAME);
         e[kept++] = e[i];
