@@ -1,4 +1,4 @@
-/* VP9's default probabilities in the layout of nvdec_vp9EntropyProbs_t. Generated, see docs/SOURCES.md. */
+/* VP9's default probabilities in the layout of nvdec_vp9EntropyProbs_t. Printed from the tables of FFmpeg (https://github.com/averne/FFmpeg, branch nvtegra, caeec83). */
 137,30,42,148,151,207,70,52,92,45,102,136,116,180,74,90,73,32,19,187,222,215,46,34,91,30,32,116,121,186,93,86,
 72,35,36,149,68,206,68,63,73,31,28,138,57,124,55,122,67,23,21,140,126,197,40,37,86,27,28,128,154,212,45,43,
 74,32,27,107,86,160,63,134,59,67,44,140,161,202,78,67,63,36,126,146,123,158,60,90,43,46,168,134,107,128,69,142,

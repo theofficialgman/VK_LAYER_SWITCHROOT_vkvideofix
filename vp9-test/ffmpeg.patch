@@ -1,0 +1,29 @@
+diff --git a/libavcodec/vp9.c b/libavcodec/vp9.c
+index 6f2b6f5..cd44857 100644
+--- a/libavcodec/vp9.c
++++ b/libavcodec/vp9.c
+@@ -1550,6 +1550,7 @@ static int vp9_export_enc_params(VP9Context *s, VP9Frame *frame)
+     return 0;
+ }
+ 
++#include "vp9poc.h"
+ static int vp9_decode_frame(AVCodecContext *avctx, AVFrame *frame,
+                             int *got_frame, AVPacket *pkt)
+ {
+@@ -1613,6 +1614,7 @@ static int vp9_decode_frame(AVCodecContext *avctx, AVFrame *frame,
+                                        &s->s.frames[CUR_FRAME].tf : &s->s.refs[i]);
+     }
+ 
++    if (getenv("VP9DUMP")) poc_dump(avctx, pkt->data, pkt->size);
+     if (avctx->hwaccel) {
+         const FFHWAccel *hwaccel = ffhwaccel(avctx->hwaccel);
+         ret = hwaccel->start_frame(avctx, NULL, 0);
+@@ -1730,7 +1732,7 @@ static int vp9_decode_frame(AVCodecContext *avctx, AVFrame *frame,
+                     ((unsigned *)&s->td[0].counts)[j] += ((unsigned *)&s->td[i].counts)[j];
+ 
+         if (s->pass < 2 && s->s.h.refreshctx && !s->s.h.parallelmode) {
+-            ff_vp9_adapt_probs(s);
++            { poc_counts(s); ff_vp9_adapt_probs(s); }
+             ff_thread_finish_setup(avctx);
+         }
+     } while (s->pass++ == 1);
