@@ -424,7 +424,10 @@ static void apply(void)
 /* ---- the layer ---- */
 
 #define EXPORT __attribute__((visibility("default")))
-#define TEGRA_X1 0x92ba03d7u
+/* libnvrm_gpu makes the device ID from the chip and its revision: 0x92ba03d7 for GM20B a1. Without the revision: */
+#define CHIP(id)    ((id) & 0x8ff00fffu)
+#define TEGRA_X1    0x82b003d7u /* GM20B */
+#define TEGRA_X1_B  0x82e003d7u /* GM21B, the Tegra X1+ */
 #define HEVC_MAX_WIDTH  4096
 #define HEVC_MAX_HEIGHT 2304
 
@@ -477,7 +480,7 @@ PFN_vkVoidFunction next_instance(void *handle, const char *name)
     return f ? f(instance, name) : NULL;
 }
 
-/* The Tegra X1, driven by the driver version we know? */
+/* A Tegra X1 or X1+, driven by the driver version we know? */
 int affected(VkPhysicalDevice dev)
 {
     PFN_vkGetPhysicalDeviceProperties f = (void *)next_instance(dev, "vkGetPhysicalDeviceProperties");
@@ -486,7 +489,8 @@ int affected(VkPhysicalDevice dev)
     if (!f)
         return 0;
     f(dev, &p);
-    return p.vendorID == 0x10de && p.deviceID == TEGRA_X1 && dl_iterate_phdr(find, NULL);
+    return p.vendorID == 0x10de && (CHIP(p.deviceID) == TEGRA_X1 || CHIP(p.deviceID) == TEGRA_X1_B) &&
+            dl_iterate_phdr(find, NULL);
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL
