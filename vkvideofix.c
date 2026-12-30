@@ -61,9 +61,15 @@
  *    A program that waits for the status hangs. The memory type is replaced by
  *    the uncached one.
  *
+ * 11. Reading a decode status maps the query's memory and unmaps it again, and
+ *    so does recording a decode, to clear it. There is only one mapping, so a
+ *    thread that reads a status while another submits takes it away from the
+ *    other, and one of them crashes. Status reads take turns with submits.
+ *    Seen with NVIDIA's VA-API driver on top of Vulkan Video.
+ *
  * It also adds VK_KHR_video_decode_vp9: see vp9_vulkan.c.
  *
- * 1-4 and 10 are patched in memory, when a device with VK_KHR_video_queue is created,
+ * 1-4, 10 and 11 are patched in memory, when a device with VK_KHR_video_queue is created,
  * and only if the original code is found. Other drivers and GPUs are left alone.
  *
  * VKVIDEOFIX_DEBUG=1 prints what it does; DISABLE_VKVIDEOFIX=1 turns it off.
@@ -88,6 +94,7 @@
 #define OFF_BIND     0x17f2bd0  /* ldr x1, [x19, #256] */
 #define OFF_UNMAPSLICE 0x17f3e90 /* unmap after vkCmdDecodeVideoKHR read the slices */
 #define OFF_QUERYTYPE 0x17f6340 /* picks the memory type of decode status queries */
+#define OFF_STATUS   0x17ee900  /* map, read and unmap a decode status */
 #define OFF_MAPIMAGE 0x17928d0  /* map memory into the image's own range */
 #define OFF_LOOKUP   0x17f3b90  /* picture handle lookup */
 #define OFF_GETHANDLE 0x178d740 /* handle of a memory object */
@@ -251,7 +258,7 @@ static int (*real_submit)(void *, const struct cmd *, uint32_t, void *, void *,
 /* Fix 8: what the last submits of a video queue set the chip's counter to when they are done */
 #define RING 16
 static struct video_queue { VkQueue queue; uint32_t id, n, done[RING]; } video_queues[8];
-static __thread VkQueue submitting; /* set while submit_lock is held */
+static __thread VkQueue submitting; /* set while submit_lock is held for a submit */
 
 static void submitted(uint32_t id, uint32_t done)
 {
@@ -336,6 +343,32 @@ static int submit(void *ch, const struct cmd *cmds, uint32_t ncmds, void *a3, vo
     return ret;
 }
 
+/* Fix 11 */
+static pthread_mutex_t submit_lock = PTHREAD_MUTEX_INITIALIZER;
+static __thread int locked; /* this thread holds submit_lock */
+__attribute__((visibility("hidden"))) uintptr_t vkvideofix_status_resume;
+int vkvideofix_driver_status(void *dec, void *mem, uint32_t offset, void *out, uint32_t full) __attribute__((visibility("hidden")));
+__asm__(
+"   .text\n   .p2align 4\n   .hidden vkvideofix_driver_status\n"
+"   .globl vkvideofix_driver_status\nvkvideofix_driver_status:\n"
+"   stp x19, x20, [sp, #-64]!\n  str x30, [sp, #56]\n  str x25, [sp, #48]\n"
+"   adrp x16, vkvideofix_status_resume\n  ldr x16, [x16, :lo12:vkvideofix_status_resume]\n"
+"   br  x16\n");
+
+static int read_status(void *dec, void *mem, uint32_t offset, void *out, uint32_t full)
+{
+    int r;
+
+    if (!mem)
+        return -1;
+    if (locked)
+        return vkvideofix_driver_status(dec, mem, offset, out, full);
+    pthread_mutex_lock(&submit_lock);
+    r = vkvideofix_driver_status(dec, mem, offset, out, full);
+    pthread_mutex_unlock(&submit_lock);
+    return r;
+}
+
 static void apply(void)
 {
     static const uint32_t bind_old[] = { 0xf9408261 }, bind_new[] = { 0xaa1403e1 };
@@ -345,13 +378,16 @@ static void apply(void)
     static const uint32_t query_old[] = { 0x97fe05d0 }, query_new[] = { 0x52800020 };
     static const uint32_t look_old[] = { 0xaa0003e3, 0xf9407800, 0xb40003a0, 0xf941a000 };
     static const uint32_t map_old[]  = { 0xb9413008, 0x7100005f, 0xb94003e9, 0x7a411900 };
-    uint32_t look_new[4], map_new[4];
+    /* cbz x1 is the third: read_status() does that */
+    static const uint32_t status_old[] = { 0xa9bc53f3, 0xf9001ffe, 0xb4000ba1, 0xf9001bf9 };
+    uint32_t look_new[4], map_new[4], status_new[4];
 
     if (!dl_iterate_phdr(find, NULL))
         return;
     if (memcmp((void *)(base + OFF_BIND), bind_old, sizeof(bind_old)) ||
         memcmp((void *)(base + OFF_UNMAPSLICE), unmap_old, sizeof(unmap_old)) ||
         memcmp((void *)(base + OFF_QUERYTYPE), query_old, sizeof(query_old)) ||
+        memcmp((void *)(base + OFF_STATUS), status_old, sizeof(status_old)) ||
         memcmp((void *)(base + OFF_LOOKUP), look_old, sizeof(look_old)) ||
         memcmp((void *)(base + OFF_MAPIMAGE), map_old, sizeof(map_old))) {
         LOG("unexpected driver code, not patching\n");
@@ -366,10 +402,13 @@ static void apply(void)
     }
     get_handle        = (void *)(base + OFF_GETHANDLE);
     vkvideofix_resume = base + OFF_MAPIMAGE + 16;
+    vkvideofix_status_resume = base + OFF_STATUS + 16;
     jump(look_new, picture_handle);
+    jump(status_new, read_status);
     jump(map_new, vkvideofix_map_hook);
     if (patch(base + OFF_MAPIMAGE, map_old, map_new, 4) ||
         patch(base + OFF_LOOKUP, look_old, look_new, 4) ||
+        patch(base + OFF_STATUS, status_old, status_new, 4) ||
         patch(base + OFF_UNMAPSLICE, unmap_old, unmap_new, 1) ||
         patch(base + OFF_QUERYTYPE, query_old, query_new, 1) ||
         patch(base + OFF_BIND, bind_old, bind_new, 1))
@@ -581,7 +620,6 @@ GetPhysicalDeviceVideoCapabilitiesKHR(VkPhysicalDevice dev, const VkVideoProfile
 }
 
 /* Fix 8: one submit or wait for idle at a time (not presenting: that costs 4K60 frames and isn't needed) */
-static pthread_mutex_t submit_lock = PTHREAD_MUTEX_INITIALIZER;
 
 /* When all command buffers are in use the driver waits for one inside vkQueueSubmit. With the lock held that would stop
  * the display too, so wait here first, until few enough pictures are waiting. Not many more than the decoder needs to stay
@@ -624,7 +662,9 @@ name params \
         wait_for_room(queue); \
     pthread_mutex_lock(&submit_lock); \
     submitting = queue; \
+    locked = 1; \
     r = f args; \
+    locked = 0; \
     submitting = NULL; \
     pthread_mutex_unlock(&submit_lock); \
     return r; \

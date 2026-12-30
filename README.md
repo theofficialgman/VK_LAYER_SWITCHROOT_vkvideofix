@@ -66,6 +66,7 @@ Firefox 162 can use the layer only with its media sandbox off, which is not suit
 | Graphics and video queue share a fence that a video submit frees 1-2 ms before it forgets it | mpv 0.41 with FFmpeg 8 crashed at 7 of 10 starts |
 | To reuse one of its 8 command buffers, the driver waits for the newest picture, not for the one that used the buffer | One picture at a time from the ninth on: late frames in H.264 4K60 |
 | The memory of decode status queries is cached by the CPU, which can't see what the decoder writes there | A program that waits for the status of a picture hangs |
+| The memory of decode status queries is unmapped after each use, even if another thread is using it | Crash in programs that read the status of a picture in one thread and submit the next in another |
 
 The top of [vkvideofix.c](vkvideofix.c) explains each fix.
 
